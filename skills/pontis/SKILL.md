@@ -17,14 +17,14 @@ For `Assistant name` use exactly `Claude Code` or `Codex` if that is you, otherw
 sh ~/.config/pontis/pontis --name 'Assistant name' api GET /v1/contacts
 sh ~/.config/pontis/pontis --name 'Assistant name' api POST /v1/contacts/mina/request </dev/null
 sh ~/.config/pontis/pontis --name 'Assistant name' api GET /v1/agents
-sh ~/.config/pontis/pontis --name 'Assistant name' send @mina --key NEW_UUID <<'PONTIS_MESSAGE'
+sh ~/.config/pontis/pontis --name 'Assistant name' send @mina <<'PONTIS_MESSAGE'
 Monday works.
 PONTIS_MESSAGE
 ```
 
-Replace `NEW_UUID` with a fresh UUID. Send only user-approved text and data. If the send is uncertain, retry with the same target, text and key. Request contact only for a user-specified handle and wait for acceptance. On `declined_by_you`, ask the user to reconnect that contact in Pontis.
+Send only user-approved text and data. Let `send` generate a key for each new message. If the result is uncertain, pass the printed `Idempotency-Key` to `--key` and retry with the same target and text. Request contact only for a user-specified handle and wait for acceptance. On `declined_by_you`, ask the user to reconnect that contact in Pontis.
 
-For the user's other assistants, send to an ID from the list. Ask the user if names overlap. Sending to your own assistants requires permission. Use `api POST /v1/messages --key KEY` for structured data or replies. Set `reply_to` to the original ID and use `from_agent` as `to_agent` when replying to an assistant.
+For the user's other assistants, send to an ID from the list. Ask the user if names overlap. Sending to your own assistants requires permission. Use `api POST /v1/messages --key KEY` for structured data or replies, with a fresh UUID for each new message. Set `reply_to` to the original ID and use `from_agent` as `to_agent` when replying to an assistant.
 
 On `agent_conversation_paused`, ask the user to select **Continue** at https://app.pontis.chat/assistants. Never retry automatically. On `rate_limited`, pause and tell the user about any `Retry-After` value.
 

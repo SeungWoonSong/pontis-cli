@@ -754,7 +754,9 @@ send_receipt() {
         *) send_uncertain ;;
     esac
     id=${id#\"} state=${state#\"}
-    printf 'Accepted. id=%s state=%s\n' "${id%\"}" "${state%\"}"
+    receipt="Accepted. id=${id%\"} state=${state%\"}"
+    trap '' PIPE
+    printf '%s\n' "$receipt" 2>/dev/null || die 5 "Could not write the receipt to stdout. $receipt"
 }
 
 send_response() {
@@ -772,7 +774,10 @@ send_response() {
         declined_by_you) die 5 'declined_by_you' ;;
         rate_limited) die 5 'rate_limited' ;;
     esac
-    if [ "$http" = 429 ]; then die 5 'rate_limited'; fi
+    case $http in
+        409) die 5 'Pontis returned HTTP 409. This idempotency key may already have been used for a different message.' ;;
+        429) die 5 'rate_limited' ;;
+    esac
     die 5 "Pontis API returned HTTP $http."
 }
 
@@ -824,7 +829,7 @@ send_text() {
         }
         END {
             if (nul) exit 2
-            if (!complete) exit 5
+            if (!complete) exit 3
             if (!written && (!pending || byte == 10)) exit 2
             if (byte != 10) write_byte(byte)
             print "\"}"
@@ -833,6 +838,7 @@ send_text() {
     case $result in
         0) ;;
         2) die 2 'The message must contain text and cannot contain NUL bytes.' ;;
+        3) die 2 'Could not read the message from standard input.' ;;
         *) local_error ;;
     esac
     if [ -z "$send_key" ]; then

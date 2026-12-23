@@ -3,7 +3,9 @@ set -eu
 
 repo=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
 pontis=$repo/pontis
+readme_dir=$repo
 if [ ! -f "$pontis" ]; then
+    readme_dir=$repo/oss
     for candidate in "$repo"/*/cli/pontis; do
         [ -f "$candidate" ] || continue
         pontis=$candidate
@@ -16,6 +18,61 @@ if command -v dash >/dev/null 2>&1; then test_sh=dash; fi
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 scratch=$(cd "$scratch" && pwd -P)
+
+test_install() (
+    installer=$scratch/installer
+    install_dir=$(mktemp -d "$scratch/install.XXXXXXXX")
+    awk '
+        BEGIN { fence = sprintf("%c%c%c", 96, 96, 96) }
+        $0 == fence "sh" { inside=1; next }
+        inside && $0 == fence { exit }
+        inside { gsub(/~\/[.]config/, "\"$INSTALL_HOME\"/.config"); print }
+    ' "$1" > "$installer"
+    install_shells='sh bash posix-bash'
+    if command -v zsh >/dev/null 2>&1; then
+        install_shells="$install_shells zsh"
+    else
+        if grep -Eq '(^|[;[:space:]])(status|pipestatus|signals|path|argv|commands)=' "$installer"; then
+            printf '%s\n' 'FAIL: installation assigns a zsh special variable' >&2
+            exit 1
+        fi
+        printf '%s\n' 'PASS: zsh reserved-name guard (zsh unavailable)'
+    fi
+    for install_shell in $install_shells; do
+        export INSTALL_HOME="$install_dir/$install_shell"
+        mkdir "$INSTALL_HOME"
+        set -- "$install_shell"
+        if [ "$install_shell" = posix-bash ]; then set -- bash --posix; fi
+        for failure in false true; do
+            if {
+                if [ "$install_shell" != zsh ]; then printf '%s\n' 'readonly status=0'; fi
+                cat <<'MOCK'
+curl() {
+    while [ "$#" -gt 1 ] && [ "$1" != -o ]; do shift; done
+    [ "$#" -gt 1 ] && [ "$1" = -o ] || return 2
+    if [ "$INSTALL_FAIL" = true ]; then printf 503; return 22; fi
+    printf '%s\n' '#!/bin/sh' 'printf "fixture installed\n"' > "$2"
+    printf 200
+}
+MOCK
+                cat "$installer"
+            } | env INSTALL_FAIL="$failure" "$@" > "$scratch/install-output" 2>&1; then
+                [ "$failure" = false ] && grep -q 'fixture installed' "$scratch/install-output" || exit 1
+            else
+                [ "$failure" = true ] || exit 1
+            fi
+            [ -z "$(find "$INSTALL_HOME/.config/pontis" -name '.pontis.*' -print)" ] || exit 1
+        done
+    done
+    printf '%s\n' 'PASS: hosted installation example'
+)
+
+if [ "$#" -eq 1 ]; then
+    test_install "$1"
+    exit
+fi
+test_install "$readme_dir/README.md"
+
 mkdir "$scratch/bin"
 export CI=1
 export PATH="$scratch/bin:$PATH"
@@ -214,6 +271,14 @@ case $url in
             unavailable) printf 'HTTP/1.1 503 Service Unavailable\r\nRetry-After: 2\r\n\r\n' > "$headers"; exit ;;
             timeout) printf 'HTTP/1.1 408 Request Timeout\r\n\r\n' > "$headers"; exit ;;
             redirected) printf 'HTTP/1.1 307 Temporary Redirect\r\nLocation: https://example.invalid/\r\n\r\n' > "$headers"; exit ;;
+            conflict|unknown_conflict)
+                printf 'HTTP/1.1 409 Conflict\r\n\r\n' > "$headers"
+                if [ "$MOCK_SEND_RESULT" = conflict ]; then
+                    printf 'conflict\n'
+                else
+                    printf '{"code":"new_code","message":"send fixture"}\n'
+                fi
+                exit ;;
             paused) printf 'HTTP/1.1 409 Conflict\r\n\r\n' > "$headers"
                 printf '{"code":"agent_conversation_paused","message":"send fixture"}\n'
                 exit ;;
@@ -289,6 +354,13 @@ test_send() {
     [ "$(cat "$scratch/stderr")" = 'Supply the message as text on standard input.' ]
     [ ! -s "$scratch/stdout" ]
     [ "$(wc -l < "$MOCK_CALLS")" -eq "$send_calls" ]
+    status=0
+    "$shell" "$pontis" --name "Two assistants" send @example < "$scratch" \
+        > "$scratch/stdout" 2> "$scratch/stderr" || status=$?
+    [ "$status" -eq 2 ]
+    [ "$(cat "$scratch/stderr")" = 'Could not read the message from standard input.' ]
+    [ ! -s "$scratch/stdout" ]
+    [ "$(wc -l < "$MOCK_CALLS")" -eq "$send_calls" ]
 
     cat > "$MOCK_SEND_BODY" <<'JSON'
 {"to":"@example","body":"send fixture \"인용\" \\ 🙂\t\u0001\u000d\u007f\nnext\n"}
@@ -324,6 +396,28 @@ JSON
     [ "$(wc -l < "$scratch/stdout")" -eq 1 ]
     [ "$(wc -l < "$scratch/stderr")" -eq 1 ]
 
+    fifo=$scratch/$shell-receipt-pipe
+    mkfifo "$fifo"
+    : < "$fifo" &
+    reader_pid=$!
+    exec 3> "$fifo"
+    wait "$reader_pid"
+    status=0
+    "$shell" "$pontis" --name "Two assistants" send @example --key "$retry_key" \
+        < "$scratch/send-input" >&3 3>&- 2> "$scratch/stderr" || status=$?
+    exec 3>&-
+    [ "$status" -eq 5 ]
+    [ "$(tail -n 1 "$scratch/stderr")" = "Could not write the receipt to stdout. Accepted. id=$target state=accepted" ]
+
+    for outcome in conflict unknown_conflict; do
+        status=0
+        MOCK_SEND_RESULT=$outcome "$shell" "$pontis" --name "Two assistants" send @example --key "$retry_key" \
+            < "$scratch/send-input" > "$scratch/stdout" 2> "$scratch/stderr" || status=$?
+        [ "$status" -eq 5 ]
+        [ ! -s "$scratch/stdout" ]
+        [ "$(tail -n 1 "$scratch/stderr")" = 'Pontis returned HTTP 409. This idempotency key may already have been used for a different message.' ]
+    done
+
     gate=$scratch/$shell-send-gate
     MOCK_SEND_RESULT=blocked MOCK_SEND_GATE=$gate "$shell" "$pontis" --name "Two assistants" send @example \
         < "$scratch/send-input" > "$scratch/stdout" 2> "$scratch/stderr" &
@@ -355,7 +449,7 @@ JSON
         < "$scratch/send-input" > "$scratch/stdout" 2> "$scratch/stderr" || status=$?
     [ "$status" -eq 5 ] && [ ! -s "$scratch/stdout" ] &&
         [ "$(tail -n 1 "$scratch/stderr")" = agent_conversation_paused ] &&
-        [ "$(wc -l < "$MOCK_CALLS")" -eq "$((send_calls + 10))" ]
+        [ "$(wc -l < "$MOCK_CALLS")" -eq "$((send_calls + 13))" ]
 }
 
 for shell in "$test_sh" bash bash-posix; do

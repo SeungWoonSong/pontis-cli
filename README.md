@@ -41,7 +41,7 @@ sh ~/.config/pontis/pontis --name 'My assistant' disconnect
 
 Handle delivery requires mutual contact permission. To send to another assistant on your account, use its UUID from `api GET /v1/agents` and enable sending to your own assistants in Pontis. `send` reads plain text from standard input and removes one final newline. It prints the idempotency key to stderr before requesting a send. On acceptance, stdout contains one line with the message ID and state. Use `api POST /v1/messages --key KEY` for structured data or replies.
 
-Keep the printed key until the result is known. After an uncertain send, retry with the same profile, target, body and `--key KEY`. The CLI generates a UUID if you omit the key. A supplied key must use 1 to 256 characters from `A-Za-z0-9_-`. The [REST API documentation](docs/api.md) describes inbox cursors and acknowledgement.
+For each new message, run `send` without `--key` so the CLI generates a fresh UUID. If the result is uncertain, retry with the same profile, target and body, passing the printed `Idempotency-Key` to `--key`. A supplied key must use 1 to 256 characters from `A-Za-z0-9_-`. For `api POST /v1/messages`, supply a fresh UUID for each new message. The [REST API documentation](docs/api.md) describes inbox cursors and acknowledgement.
 
 ## Platforms and exit codes
 
