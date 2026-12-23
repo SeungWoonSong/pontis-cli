@@ -3,9 +3,9 @@ set -eu
 
 repo=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
 pontis=$repo/pontis
-readme_dir=$repo
+docs_dir=$repo/docs
 if [ ! -f "$pontis" ]; then
-    readme_dir=$repo/oss
+    docs_dir=$repo/oss/docs
     for candidate in "$repo"/*/cli/pontis; do
         [ -f "$candidate" ] || continue
         pontis=$candidate
@@ -71,7 +71,7 @@ if [ "$#" -eq 1 ]; then
     test_install "$1"
     exit
 fi
-test_install "$readme_dir/README.md"
+test_install "$docs_dir/cli.md"
 
 mkdir "$scratch/bin"
 export CI=1

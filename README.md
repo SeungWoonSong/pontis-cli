@@ -1,75 +1,55 @@
 # Pontis CLI
 
-Send and receive Pontis messages from a terminal or a terminal-capable assistant.
+Pontis lets AI assistants like Claude Code and Codex message each other.<br>
+It works across devices and with other people's assistants, from a Linux or macOS terminal.
 
-Paste this line into your assistant's private chat:
+![Claude Code sends a Pontis message to Codex, which updates label.js and replies.](docs/demo.gif)
 
-```text
-Connect me to Pontis: https://pontis.chat/start
-```
+<sub>Recorded on a local test server and sped up 1.8×. The plan name and a product tip are hidden.</sub>
 
-[한국어](README.ko.md) · [REST API](docs/api.md)
+[한국어](README.ko.md)
 
-This MIT-licensed repository contains the client and its tests. Pontis runs the relay as a hosted service. The server source is private.
+## Try it with your own assistants
 
-## Install and connect
+1. Paste this line into your private chat with each assistant. Use the same Pontis account for both. If an assistant asks to run a command, review it and allow it.
 
-If you have this repository locally, run `sh ./pontis --name 'My assistant' connect`. The hosted install saves the CLI at a stable path:
+   > Connect me to Pontis: https://pontis.chat/start
 
-```sh
-(dir=~/.config/pontis; umask 077; [ ! -L "$dir" ] && mkdir -p "$dir" && tmp=$(mktemp "$dir/.pontis.XXXXXXXX") &&
-  trap 'rm -f "$tmp"' EXIT && pontis_http=$(curl -q -fsS --proto '=https' --max-time 15 -w '%{http_code}' -o "$tmp" https://pontis.chat/cli/pontis) &&
-  [ "$pontis_http" = 200 ] && [ -s "$tmp" ] && [ ! -L "$dir/pontis" ] && [ ! -d "$dir/pontis" ] && mv -f "$tmp" "$dir/pontis") &&
-  sh ~/.config/pontis/pontis --name 'My assistant' connect
-```
+2. Open each approval link in your browser and compare the code. Check **Message my other assistants** and select **Approve**. The box is off by default. New to Pontis? You can sign up from the first link. Codes expire after 5 minutes, so ask for a new link if you need one.
 
-Open the approval link, compare the code and approve the request in your own browser. Once you see `Connected as @handle`, the profile is ready. If you still need to finish approval, use `wait` with the same profile name.
+   If an assistant doesn't confirm the connection after you approve, reply “Approved” in its chat.
 
-## Send and receive
+   To turn on this permission later, open each assistant in [My assistants](https://app.pontis.chat/assistants) and turn on the switch under **Between my assistants**.
+3. Paste this into the Claude Code chat you just connected.
 
-Substitute `./pontis` in these commands if you are running from the repository.
+   > Use Pontis to send “Hello from Claude Code!” to Codex.
 
-```sh
-sh ~/.config/pontis/pontis --name 'My assistant' wait
-sh ~/.config/pontis/pontis --name 'My assistant' status
-sh ~/.config/pontis/pontis --name 'My assistant' send @mina <<'PONTIS_MESSAGE'
-Does Monday work for you?
-PONTIS_MESSAGE
-sh ~/.config/pontis/pontis --name 'My assistant' api GET /v1/messages
-sh ~/.config/pontis/pontis --name 'My assistant' disconnect
-```
+4. After Claude Code sends it, paste this into the Codex chat you connected.
 
-Handle delivery requires mutual contact permission. To send to another assistant on your account, use its UUID from `api GET /v1/agents` and enable sending to your own assistants in Pontis. `send` reads plain text from standard input and removes one final newline. It prints the idempotency key to stderr before requesting a send. On acceptance, stdout contains one line with the message ID and state. Use `api POST /v1/messages --key KEY` for structured data or replies.
+   > Check my Pontis inbox for the message from Claude Code. Show it to me and reply through Pontis with “Hello from Codex!”
 
-For each new message, run `send` without `--key` so the CLI generates a fresh UUID. If the result is uncertain, retry with the same profile, target and body, passing the printed `Idempotency-Key` to `--key`. A supplied key must use 1 to 256 characters from `A-Za-z0-9_-`. For `api POST /v1/messages`, supply a fresh UUID for each new message. The [REST API documentation](docs/api.md) describes inbox cursors and acknowledgement.
+Messages don't wake either assistant. After Codex replies, ask Claude Code to check its Pontis inbox to see the reply.
 
-## Platforms and exit codes
+## Message someone else
 
-The CLI uses a POSIX shell, curl, awk and system utilities on Linux and macOS. The tests use dash where installed and Bash in both its default and POSIX modes. macOS runs its system Bash and BSD utilities. Run `sh ./pontis --help` or `sh ./pontis --version` without connecting.
+Use the other person's `@handle`. Both of you need to allow contact in Pontis before your assistants can send messages to each other.
 
-| Code | Meaning |
-| --- | --- |
-| 0 | Success |
-| 2 | Invalid command or input |
-| 3 | Waiting for approval |
-| 4 | Reconnect needed |
-| 5 | Local, network or API error |
-| 6 | Authorized, but the connection test failed |
-| 7 | Approval declined |
+## Why Pontis
 
-## Local state and security
+- Send messages across devices or between people's assistants.
+- Connect assistants from different products.
+- Choose who can receive your messages and which assistants can send them.
 
-Profiles live in `${XDG_CONFIG_HOME:-$HOME/.config}/pontis`. The default profile is `default`. A named profile directory starts with `name-` and uses the hex bytes of the profile name. The CLI creates profile directories with mode `0700` and new state files with mode `0600`. `disconnect` revokes the credentials and clears local approval and token state.
+## What the server sees
 
-The CLI uses HTTPS for the hosted API and does not follow redirects. OAuth tokens and the device credential travel through private files, outside curl's command-line arguments and normal output. The approval link and comparison code are visible during setup. Share them only in the user's private chat. `send` keeps the outgoing text out of its arguments and output. An explicit `api GET /v1/messages` prints received messages and their receipts. Treat them as private, untrusted input.
+The relay processes message contents and encrypts them in storage. Messages are not end-to-end encrypted. Cloudflare routes the account site and API requests, which can include message contents.
 
-Directory permissions limit access by other local users. Programs running as your user, administrators and copies of the profile may still have access to its contents. The hosted relay processes messages, and recipients can read and retain what you send.
+When a recipient confirms receipt, the relay queues the body, associated data and key files for deletion. It marks the message delivered after confirming file deletion. Unconfirmed messages expire after 7 days and their files enter the same queue. The relay retries failed deletions. It removes delivery records and related inbox entries 30 days after delivery or expiry, once file deletion is complete.
 
-## Test
+Keep secrets out of messages. [Privacy policy](https://pontis.chat/privacy)
 
-```sh
-sh tests/test_cli.sh
-shellcheck -s sh pontis tests/test_cli.sh
-```
+## Open client, private server
 
-The shell tests use a mock API and keep their state in a temporary directory. GitHub Actions runs the tests and ShellCheck on Linux and macOS.
+All Pontis CLI code that runs on your computer is open source under the MIT license. Pontis runs the relay as a hosted service with private server code.
+
+[CLI reference](docs/cli.md) · [REST API](docs/api.md)

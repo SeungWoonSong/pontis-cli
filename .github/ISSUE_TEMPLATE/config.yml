@@ -1,0 +1,4 @@
+contact_links:
+  - name: Report a security issue privately
+    url: https://github.com/SeungWoonSong/pontis-cli/security/advisories/new
+    about: Report vulnerabilities using GitHub private vulnerability reporting.
