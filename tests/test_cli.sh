@@ -359,11 +359,12 @@ test_send() {
     "$shell" "$pontis" --name "Two assistants" send @example < "$scratch" \
         > "$scratch/stdout" 2> "$scratch/stderr" || status=$?
     [ "$status" -eq 2 ]
+    read_error='Could not read the message from standard input.'
     # BSD od reports success after a directory read error, so the message is empty there.
-    case $(cat "$scratch/stderr") in
-        'Could not read the message from standard input.' | 'The message must contain text and cannot contain NUL bytes.') ;;
-        *) return 1 ;;
-    esac
+    if od -An -v -tu1 < "$scratch" >/dev/null 2>&1; then
+        read_error='The message must contain text and cannot contain NUL bytes.'
+    fi
+    [ "$(cat "$scratch/stderr")" = "$read_error" ]
     [ ! -s "$scratch/stdout" ]
     [ "$(wc -l < "$MOCK_CALLS")" -eq "$send_calls" ]
 
