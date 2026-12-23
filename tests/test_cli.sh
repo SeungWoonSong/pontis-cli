@@ -348,7 +348,8 @@ test_send() {
         fi
     done
     status=0
-    env XDG_CONFIG_HOME=invalid "$shell" "$pontis" send @example 0<&- \
+    # Some env implementations reopen a closed stdin as /dev/null.
+    XDG_CONFIG_HOME=invalid "$shell" "$pontis" send @example 0<&- \
         > "$scratch/stdout" 2> "$scratch/stderr" || status=$?
     [ "$status" -eq 2 ]
     [ "$(cat "$scratch/stderr")" = 'Supply the message as text on standard input.' ]
@@ -358,7 +359,11 @@ test_send() {
     "$shell" "$pontis" --name "Two assistants" send @example < "$scratch" \
         > "$scratch/stdout" 2> "$scratch/stderr" || status=$?
     [ "$status" -eq 2 ]
-    [ "$(cat "$scratch/stderr")" = 'Could not read the message from standard input.' ]
+    # BSD od reports success after a directory read error, so the message is empty there.
+    case $(cat "$scratch/stderr") in
+        'Could not read the message from standard input.' | 'The message must contain text and cannot contain NUL bytes.') ;;
+        *) return 1 ;;
+    esac
     [ ! -s "$scratch/stdout" ]
     [ "$(wc -l < "$MOCK_CALLS")" -eq "$send_calls" ]
 
