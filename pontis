@@ -1,0 +1,892 @@
+#!/bin/sh
+set +x
+set -eu
+umask 077
+LC_ALL=C
+export LC_ALL
+auth_config=
+request_body=
+
+die() { printf '%s\n' "$2" >&2; exit "$1"; }
+usage() { die 2 'Usage: pontis [--name NAME] COMMAND (see pontis --help)'; }
+help() {
+    cat <<'EOF'
+Usage: pontis [--name NAME] COMMAND
+  connect                          Start or verify a connection
+  wait                             Wait for approval and test the connection
+  status                           Test the connection
+  disconnect                       Revoke the connection
+  send TARGET [--key KEY]          Send text from stdin to an @handle or agent UUID
+  api METHOD /v1/... [--key KEY]    Call the REST API (JSON request body on stdin)
+  --help                           Show this help
+  --version                        Show the CLI version
+
+Exit codes: 0 success, 2 invalid usage or input, 3 awaiting approval,
+4 reconnect required, 5 local, network or API error, 6 connection test
+failed, 7 approval declined.
+EOF
+}
+local_error() { die 5 'Could not use the private Pontis profile. Check its path and permissions.'; }
+reconnect() { die 4 "$1 Run pontis connect again with this profile."; }
+declined() { die 7 'The user declined the Pontis connection. Wait for the user to ask before starting again.'; }
+
+opaque() {
+    case $1 in ''|*[!a-zA-Z0-9_-]*) return 1 ;; esac
+    [ "${#1}" -le 256 ]
+}
+
+uuid_format() {
+    case $1 in ????????-????-????-????-????????????) ;; *) return 1 ;; esac
+    [ "$(printf '%s' "$1" | tr -d '[:xdigit:]')" = '----' ]
+}
+
+name=default
+if [ "${1:-}" = --name ]; then
+    [ "$#" -ge 3 ] || usage
+    name=$2
+    shift 2
+fi
+action=${1:-}
+[ "$#" -gt 0 ] || usage
+shift
+if [ "$action" = connect ] && [ "${1:-}" = --name ]; then
+    [ "$#" -eq 2 ] || usage
+    name=$2
+    shift 2
+fi
+api_method=
+key_config=
+case $action in
+    --help) [ "$#" -eq 0 ] || usage; help; exit 0 ;;
+    --version) [ "$#" -eq 0 ] || usage; printf '%s\n' 'pontis 1.1.0'; exit 0 ;;
+    connect|wait|status|disconnect) [ "$#" -eq 0 ] || usage ;;
+    send)
+        [ "$#" -eq 1 ] || [ "$#" -eq 3 ] || usage
+        case $1 in
+            @*) opaque "${1#@}" || usage; send_field=to; send_target=$1 ;;
+            *) uuid_format "$1" || usage; send_field=to_agent
+               send_target=$(printf '%s' "$1" | tr 'A-F' 'a-f') ;;
+        esac
+        send_key=
+        if [ "$#" -eq 3 ]; then
+            if [ "$2" != --key ] || ! opaque "$3"; then usage; fi
+            send_key=$3
+        fi
+        [ ! -t 0 ] || die 2 'Supply the message as text on standard input.'
+        ( : 3<&0 ) 2>/dev/null || die 2 'Supply the message as text on standard input.'
+        api_method=POST api_path=/v1/messages
+        ;;
+    api)
+        [ "$#" -eq 2 ] || [ "$#" -eq 4 ] || usage
+        case $1 in GET|POST|PUT|PATCH|DELETE|HEAD) ;; *) usage ;; esac
+        case $2 in /v1/*) ;; *) usage ;; esac
+        case $2 in *..*|*%*|*\\*|*'#'*|*[!a-zA-Z0-9/_.?\&=,~:+-]*) usage ;; esac
+        api_method=$1 api_path=$2
+        if [ "$#" -eq 4 ]; then
+            if [ "$3" != --key ] || ! opaque "$4"; then usage; fi
+            key_config="header = \"Idempotency-Key: $4\""
+        fi
+        ;;
+    *) usage ;;
+esac
+if [ -z "$name" ] || [ "${#name}" -gt 100 ] ||
+    [ "$(printf '%s' "$name" | tr -d '[:cntrl:]')" != "$name" ]; then usage; fi
+
+origin=${PONTIS_TEST_API_URL:-https://api.pontis.chat}
+protocols='=https'
+if [ "$origin" != https://api.pontis.chat ]; then
+    printf '%s\n' "$origin" | awk '
+        NR == 1 && /^https?:\/\/(127\.0\.0\.1|\[::1\])(:[0-9]+)?$/ { ok=1 }
+        END { exit !(NR == 1 && ok) }' || die 2 'The test API URL must be a loopback origin.'
+    protocols='=http,https'
+fi
+
+private_dir() {
+    [ ! -L "$1" ] || local_error
+    mkdir -p "$1" || local_error
+    [ "$(find "$1" -prune -type d -user "$owner" -print)" = "$1" ] || local_error
+    chmod u=rwx,go=,u-s,g-s,o-t "$1" || local_error
+}
+
+base=${XDG_CONFIG_HOME:-$HOME/.config}
+case $base in /*) ;; *) local_error ;; esac
+[ "$(printf '%s' "$base" | tr -d '[:cntrl:]')" = "$base" ] || local_error
+root=$base/pontis
+profile=$root/default
+if [ "$name" != default ]; then
+    profile=$root/name-$(printf '%s' "$name" | od -An -v -tx1 | tr -d '[:space:]')
+fi
+if [ "$origin" != https://api.pontis.chat ]; then
+    profile=$profile-test-$(printf '%s' "$origin" | cksum | awk '{print $1}')
+fi
+owner=$(id -u) || local_error
+private_dir "$root"
+private_dir "$profile"
+
+claim=
+input=
+lock=$profile/lock
+lease=
+lease_inode=
+lease_deadline=0
+serial=0
+client=$profile/client
+pending=$profile/pending
+poll=$profile/poll
+grant=$profile/tokens
+exchange=$profile/exchange
+refresh=$profile/refresh
+for file in "$client" "$pending" "$poll" "$grant" "$exchange" "$refresh"; do
+    if [ -L "$file" ] || { [ -e "$file" ] && [ ! -f "$file" ]; }; then local_error; fi
+done
+
+now() { date +%s; }
+busy() { die 5 'This Pontis profile is busy. Try again shortly.'; }
+identity() { stat -c '%i %Y' "$1" 2>/dev/null || stat -f '%i %m' "$1" 2>/dev/null; }
+
+clean_work() {
+    cutoff=$(( $(now) - 3600 ))
+    for work in "$profile"/.work.* "$profile"/.input.*; do
+        if [ -L "$work" ] || [ ! -e "$work" ]; then continue; fi
+        details=$(identity "$work") || continue
+        modified=${details#* }
+        if uint "$modified" && [ "$modified" -lt "$cutoff" ] &&
+            [ "$(find "$work" -prune -user "$owner" -print 2>/dev/null)" = "$work" ] &&
+            [ "$(identity "$work")" = "$details" ]; then
+            rm -rf "$work"
+        fi
+    done
+}
+
+owns_lease() {
+    [ -n "$lease" ] && [ "$(now)" -lt "$lease_deadline" ] && [ ! -L "$lock" ] || return 1
+    details=$(identity "$lock") || return 1
+    [ "${details%% *}" = "$lease_inode" ] && [ ! -L "$lock/$lease" ] && [ -d "$lock/$lease" ]
+}
+
+require_owner() { owns_lease || busy; }
+write_profile() { require_owner; "$@" || local_error; }
+
+lock_state() {
+    [ ! -L "$lock" ] && [ -d "$lock" ] || return 1
+    details=$(identity "$lock") || return 1
+    inode=${details%% *} created=${details#* }
+    generation=empty-$inode-$created
+    for marker in "$lock"/owner-*; do
+        if [ ! -d "$marker" ] || [ -L "$marker" ]; then continue; fi
+        generation=${marker##*/}
+        created=${generation#owner-}
+        created=${created%%-*}
+        break
+    done
+    uint "$created" || return 1
+    printf '%s %s %s\n' "$generation" "$created" "$inode"
+}
+
+retire_lock() {
+    details=$(identity "$lock") || return 1
+    [ "${details%% *}" = "$2" ] || return 1
+    if [ "${1%%-*}" = owner ]; then
+        rmdir "$lock/$1" 2>/dev/null || return 1
+        details=$(identity "$lock") || return 1
+    fi
+    [ "${details%% *}" = "$2" ] && rmdir "$lock" 2>/dev/null
+}
+
+unlock() {
+    if [ -n "$lease" ]; then retire_lock "$lease" "$lease_inode" || :; fi
+    lease=
+}
+
+reap_lock() {
+    gate=$profile/reap-$2
+    if mkdir "$gate" 2>/dev/null; then
+        gate_identity=$(identity "$gate") || return 1
+        if [ "$(lock_state)" = "$1" ] && [ "$(identity "$gate")" = "$gate_identity" ]; then
+            retire_lock "$2" "$3" || :
+        fi
+        if [ "$(identity "$gate")" = "$gate_identity" ]; then rmdir "$gate" 2>/dev/null || :; fi
+        [ ! -d "$lock" ]
+    else
+        [ ! -L "$gate" ] || local_error
+        gate_identity=$(identity "$gate") || return 1
+        gate_stamp=${gate_identity#* }
+        # The election contains no work that can block. An empty abandoned gate has the same lease as the lock.
+        if uint "$gate_stamp" && [ "$(now)" -ge "$((gate_stamp + 60))" ] &&
+            [ "$(identity "$gate")" = "$gate_identity" ]; then
+            rmdir "$gate" 2>/dev/null || :
+        fi
+        return 1
+    fi
+}
+
+take_lock() {
+    lock_deadline=$(( $(now) + 12 ))
+    while :; do
+        [ ! -L "$lock" ] || local_error
+        acquired=$(now)
+        if mkdir "$lock" 2>/dev/null; then
+            serial=$((serial + 1))
+            candidate=owner-$acquired-${claim##*.}-$serial
+            lease_deadline=$((acquired + 60))
+            if [ "$(now)" -lt "$lease_deadline" ] && details=$(identity "$lock") &&
+                mkdir "$lock/$candidate" 2>/dev/null; then
+                lease_inode=${details%% *}
+                lease=$candidate
+                if owns_lease; then return; fi
+                unlock
+            fi
+        fi
+        if state=$(lock_state); then
+            read -r generation created inode <<EOF
+$state
+EOF
+            if [ "$(now)" -ge "$((created + 60))" ] && reap_lock "$state" "$generation" "$inode"; then
+                continue
+            fi
+        elif [ -e "$lock" ] && [ ! -d "$lock" ]; then
+            local_error
+        fi
+        [ "$(now)" -lt "$lock_deadline" ] || return 1
+        sleep 1
+    done
+}
+
+require_lock() { take_lock || busy; }
+
+# Read a scalar from a complete JSON object. OAuth strings used below must also match their wire format.
+json() {
+    awk -v key="$1" -v stamped="${3:-0}" -v raw="${4:-0}" '
+        NR == 1 && stamped { next }
+        { source = source $0 "\n" }
+        function space() { sub(/^[ \t\r\n]+/, "", source) }
+        function take(pattern) {
+            space()
+            if (!match(source, "^(" pattern ")")) exit 1
+            scalar = substr(source, 1, RLENGTH)
+            source = substr(source, RLENGTH + 1)
+        }
+        function value(depth,    name, open, closechar, is_scalar) {
+            if (depth > 24) exit 1
+            space()
+            open = substr(source, 1, 1)
+            if (open != "{" && open != "[") {
+                take(string "|-?(0|[1-9][0-9]*)([.][0-9]+)?([eE][+-]?[0-9]+)?|true|false|null")
+                return 1
+            }
+            closechar = open == "{" ? "}" : "]"
+            source = substr(source, 2)
+            space()
+            if (substr(source, 1, 1) != closechar) {
+                while (1) {
+                    if (open == "{") {
+                        take(string)
+                        name = scalar
+                        take(":")
+                    }
+                    is_scalar = value(depth + 1)
+                    if (depth == 0 && name == "\"" key "\"") {
+                        if (found++ || !is_scalar) exit 1
+                        answer = scalar
+                        if (!raw && answer ~ /^"/) answer = substr(answer, 2, length(answer) - 2)
+                    }
+                    space()
+                    if (substr(source, 1, 1) != ",") break
+                    source = substr(source, 2)
+                }
+            }
+            if (substr(source, 1, 1) != closechar) exit 1
+            source = substr(source, 2)
+            return 0
+        }
+        BEGIN { string = "\"([^\"\\\\\001-\037]|\\\\([\"\\\\/bfnrt]|u[[:xdigit:]][[:xdigit:]][[:xdigit:]][[:xdigit:]]))*\"" }
+        END {
+            space()
+            if (substr(source, 1, 1) != "{") exit 1
+            value(0)
+            space()
+            if (source != "") exit 1
+            if (found) print answer
+        }
+    ' "$2"
+}
+
+uint() {
+    case $1 in ''|*[!0-9]*|0[0-9]*) return 1 ;; esac
+    [ "${#1}" -le 10 ]
+}
+timestamp() { IFS= read -r stamp < "$1" && uint "$stamp"; }
+request() {
+    method=$1 path=$2 timeout=$3
+    shift 3
+    {
+        printf '%s\n' "${auth_config:-}"
+        printf '%s\n' "$@"
+        if [ -n "$request_body" ]; then printf '%s\n' 'data-binary = "@-"'; fi
+    } > "$claim/curl" || local_error
+    if [ "$method" = HEAD ]; then
+        set -- --head --output /dev/null
+    else
+        set -- --request "$method"
+    fi
+    if [ "$protocols" != '=https' ]; then set -- --noproxy '*' "$@"; fi
+    transport=0
+    if [ -n "$lease" ] && ! owns_lease; then return 75; fi
+    curl -q --silent --globoff --proto "$protocols" --max-redirs 0 \
+        --connect-timeout 5 --max-time "$timeout" --dump-header "$claim/headers" \
+        --config "$claim/curl" "$@" -- "$origin$path" \
+        < "${request_body:-/dev/null}" 2>/dev/null || transport=$?
+    if [ -n "$lease" ]; then require_owner; fi
+    [ "$transport" -eq 0 ] || return 1
+    http=$(awk 'toupper($1) ~ /^HTTP\// { status=$2 } END { print status }' "$claim/headers")
+    [ -n "$http" ]
+}
+form() { printf 'data = "%s"' "$1"; }
+oauth() {
+    request POST "$1" "$2" \
+        'header = "Content-Type: application/x-www-form-urlencoded"' "${3}" "${4:-}" "${5:-}"
+}
+
+locked_network() {
+    if "$@"; then return; else outcome=$?; fi
+    if [ "$outcome" -eq 75 ]; then return 75; fi
+    network
+}
+
+token_request() {
+    journal=$1
+    shift
+    now > "$claim/journal" || local_error
+    # A curl process can outlast the lease. Keep its output attached to the original journal inode.
+    exec 3>> "$claim/journal"
+    if ! owns_lease; then exec 3>&-; return 75; fi
+    mv -f "$claim/journal" "$journal" || local_error
+    outcome=0
+    locked_network oauth /oauth/token "$token_timeout" "$@" >&3 || outcome=$?
+    exec 3>&-
+    return "$outcome"
+}
+network() { die 5 'Pontis did not respond successfully. Try this command again.'; }
+
+load_grant() {
+    [ -f "$1" ] && timestamp "$1" || return 1
+    access=$(json access_token "$1" 1) && opaque "$access" || return 1
+    renewal=$(json refresh_token "$1" 1) || return 1
+    [ -z "$renewal" ] || opaque "$renewal" || return 1
+    seconds=$(json expires_in "$1" 1) && uint "$seconds" && [ "$seconds" -gt 0 ] || return 1
+    [ "$(json token_type "$1" 1)" = Bearer ] || return 1
+    valid_until=$((stamp + seconds))
+}
+token_timeout=8
+wait_until=$(( $(now) + 90 ))
+
+load_client() {
+    client_id=
+    if [ -f "$client" ]; then
+        IFS= read -r client_id < "$client" || local_error
+        opaque "$client_id" || local_error
+    fi
+}
+
+settle_tokens() {
+    load_grant "$1" || return 1
+    [ "$1" != "$refresh" ] || [ -n "$renewal" ] || return 1
+    write_profile mv -f "$1" "$grant"
+    if [ "$1" = "$exchange" ]; then write_profile rm -f "$pending" "$poll"; fi
+}
+
+recover_tokens() {
+    for response in "$exchange" "$refresh"; do
+        [ -f "$response" ] || continue
+        if settle_tokens "$response"; then continue; fi
+        if [ "$response" = "$exchange" ] && [ "$(json error "$response" 1)" = access_denied ]; then
+            record_denial
+        fi
+        if ! timestamp "$response"; then
+            details=$(identity "$response") || local_error
+            stamp=${details#* }
+            uint "$stamp" || local_error
+        fi
+        # A killed shell can leave curl appending to the journal until its deadline.
+        [ "$(now)" -gt "$((stamp + token_timeout + 10))" ] || busy
+        write_profile rm -f "$response"
+    done
+}
+
+locked() {
+    while :; do
+        request_body=
+        require_lock
+        recover_tokens
+        if "$@"; then unlock; return; else outcome=$?; fi
+        unlock
+        [ "$outcome" -eq 75 ] || return "$outcome"
+    done
+}
+
+clear_grant() { write_profile rm -f "$grant" "$pending" "$poll"; }
+denied() { [ -f "$poll" ] && [ "$(cat "$poll")" = denied ]; }
+
+record_denial() {
+    printf '%s\n' denied > "$claim/poll" || local_error
+    write_profile mv -f "$claim/poll" "$poll"
+    write_profile rm -f "$pending" "$exchange"
+    declined
+}
+
+invalidate_grant() {
+    rejected_access=$access
+    if take_lock; then
+        if [ ! -f "$refresh" ] && [ ! -f "$exchange" ] && load_grant "$grant" && [ "$access" = "$rejected_access" ]; then
+            clear_grant
+        fi
+        unlock
+    fi
+}
+
+needs_refresh() { [ -n "$renewal" ] && [ "$(now)" -ge "$((valid_until - 30))" ]; }
+
+refresh_grant() {
+    sent_refresh=$renewal
+    token_request "$refresh" "$(form "client_id=$client_id")" \
+        "$(form grant_type=refresh_token)" "$(form "refresh_token=$sent_refresh")" || return "$?"
+    case $http in
+        200) settle_tokens "$refresh" || network ;;
+        400|401)
+            error=$(json error "$refresh" 1) || network
+            write_profile rm -f "$refresh"
+            case $error in
+                invalid_grant|invalid_client)
+                    [ "$(json refresh_token "$grant" 1)" = "$sent_refresh" ] || busy
+                    clear_grant
+                    reconnect 'Pontis disconnected this profile.'
+                    ;;
+                *) network ;;
+            esac
+            ;;
+        *) write_profile rm -f "$refresh"; network ;;
+    esac
+}
+
+remember_access() { previous_access=$access previous_renewal=$renewal; }
+
+renew_if_needed() {
+    load_client
+    [ -n "$client_id" ] || reconnect 'Pontis is disconnected.'
+    load_grant "$grant" || reconnect 'Pontis is disconnected.'
+    remember_access
+    if needs_refresh; then refresh_grant || return "$?"; fi
+}
+
+bearer() {
+    if [ -f "$client" ] && [ ! -f "$exchange" ] && [ ! -f "$refresh" ] && load_grant "$grant" && ! needs_refresh; then
+        remember_access
+    else
+        locked renew_if_needed
+    fi
+    auth_config="header = \"Authorization: Bearer $access\""
+}
+
+json_uuid() {
+    uuid=$(json "$1" "$2" 0 1) || return 1
+    case $uuid in \"*\") ;; *) return 1 ;; esac
+    value=${uuid#\"}
+    uuid_format "${value%\"}" || return 1
+    printf '%s\n' "$uuid"
+}
+
+connection() {
+    bearer
+    request GET /v1/connection 8 > "$claim/info" || network
+    if [ "$http" = 401 ]; then
+        invalidate_grant
+        reconnect 'Pontis disconnected this profile.'
+    fi
+    [ "$http" = 200 ] || network
+    handle=$(json handle "$claim/info") || network
+    case $handle in @*) opaque "${handle#@}" || network ;; *) network ;; esac
+    if connection_id=$(json_uuid connection_id "$claim/info") &&
+        request POST /v1/connection/test 8 'header = "Content-Type: application/json"' 'data = "{}"' > "$claim/test" &&
+        [ "$http" = 200 ] && [ "$(json passed "$claim/test" 0 1)" = true ] &&
+        [ "$(json authenticated "$claim/test" 0 1)" = true ] &&
+        [ "$(json_uuid connection_id "$claim/test")" = "$connection_id" ]; then
+        return 0
+    fi
+    die 6 'Pontis authorized this profile, but the connection test did not pass. Run pontis status to retry.'
+}
+
+device() {
+    [ -f "$pending" ] && timestamp "$pending" || return 1
+    device_code=$(json device_code "$pending" 1) && opaque "$device_code" || return 1
+    code=$(json user_code "$pending" 1) || return 1
+    case $code in
+        [A-Z2-7][A-Z2-7][A-Z2-7][A-Z2-7]-[A-Z2-7][A-Z2-7][A-Z2-7][A-Z2-7]) ;;
+        *) return 1 ;;
+    esac
+    link=$(json verification_uri_complete "$pending" 1) || return 1
+    [ "$link" = "https://app.pontis.chat/device?code=$code" ] ||
+        { [ "$origin" != https://api.pontis.chat ] && [ "$link" = "$origin/device?code=$code" ]; } || return 1
+    seconds=$(json expires_in "$pending" 1) && uint "$seconds" || return 1
+    expires=$((stamp + seconds))
+    interval=$(json interval "$pending" 1) && uint "$interval" && [ "$interval" -gt 0 ] || return 1
+    [ "$(now)" -lt "$expires" ]
+}
+
+open_approval_link() {
+    "$1" "$link" </dev/null >/dev/null 2>&1 &
+    opener_pid=$!
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        if ! kill -0 "$opener_pid" 2>/dev/null; then
+            wait "$opener_pid"
+            return "$?"
+        fi
+        sleep 0.05
+    done
+    if kill -0 "$opener_pid" 2>/dev/null; then return 0; fi
+    wait "$opener_pid"
+}
+
+connect() {
+    if [ ! -f "$grant" ]; then
+        locked start_device
+    fi
+    if [ -f "$grant" ]; then
+        connection
+        printf 'Connected as %s\n' "$handle"
+        return
+    fi
+
+    printf 'Approve in Pontis: %s\nComparison code: %s\n' "$link" "$code"
+    opener=
+    if [ -z "${SSH_CONNECTION:-}${SSH_CLIENT:-}${SSH_TTY:-}${CI:-}" ]; then
+        if [ "$(uname -s)" = Darwin ]; then
+            opener=open
+        elif [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+            opener=xdg-open
+        fi
+    fi
+    if [ -n "$opener" ] && command -v "$opener" >/dev/null 2>&1 && open_approval_link "$opener"; then
+        printf '%s\n' "The link is opening in the user's browser. Run pontis wait with this profile now."
+    else
+        printf '%s\n' 'The user cannot see this output. End your turn now by sending them this link and code. Run pontis wait with this profile when they reply.'
+    fi
+}
+
+start_device() {
+    if [ -f "$grant" ]; then return; fi
+    if ! denied && device; then return; fi
+    load_client
+    owns_lease || return 75
+    write_profile rm -f "$pending" "$poll"
+    scopes='connection:read connection:test messages:send messages:receive messages:ack messages:status contacts:read contacts:request offline_access'
+    if [ -z "$client_id" ]; then
+        escaped=$(printf '%s' "$name" | sed 's/[\\"]/\\&/g')
+        printf '{"client_name":"%s","redirect_uris":["http://127.0.0.1/callback"],"token_endpoint_auth_method":"none","grant_types":["authorization_code","urn:ietf:params:oauth:grant-type:device_code","refresh_token"],"scope":"%s"}\n' "$escaped" "$scopes" > "$claim/registration" || local_error
+        # POSIX-mode Bash 3.2 keeps assignments made before a function call, so clear the body explicitly.
+        request_body=$claim/registration
+        locked_network request POST /oauth/register 8 \
+            'header = "Content-Type: application/json"' > "$claim/registered" || return "$?"
+        request_body=
+        [ "$http" = 201 ] || network
+        client_id=$(json client_id "$claim/registered") || network
+        opaque "$client_id" || network
+        printf '%s\n' "$client_id" > "$claim/client" || local_error
+        write_profile mv -f "$claim/client" "$client"
+    fi
+    scope_form=$(printf '%s' "$scopes" | tr ' ' '+')
+    locked_network oauth /oauth/device 8 "$(form "client_id=$client_id")" "$(form "scope=$scope_form")" > "$claim/device" || return "$?"
+    if [ "$http" = 401 ]; then
+        write_profile rm -f "$client"
+        reconnect 'The Pontis client registration expired.'
+    fi
+    [ "$http" = 200 ] || network
+    { now && cat "$claim/device"; } > "$claim/pending" || local_error
+    write_profile mv -f "$claim/pending" "$pending"
+    device || network
+}
+
+poll_once() {
+    if [ -f "$grant" ]; then return; fi
+    if denied; then declined; fi
+    device || reconnect 'There is no active Pontis approval request.'
+    next=$((stamp + interval))
+    if [ -f "$poll" ]; then
+        read -r next interval < "$poll" || local_error
+        if ! uint "$next" || ! uint "$interval"; then local_error; fi
+    fi
+    current=$(now)
+    if [ "$current" -lt "$next" ] || [ "$current" -ge "$wait_until" ]; then return; fi
+    load_client
+    [ -n "$client_id" ] || reconnect 'The Pontis client registration expired.'
+    next=$((current + interval))
+    owns_lease || return 75
+    save_poll
+    token_request "$exchange" "$(form "client_id=$client_id")" \
+        "$(form "grant_type=urn:ietf:params:oauth:grant-type:device_code")" "$(form "device_code=$device_code")" || return "$?"
+    if [ "$http" = 200 ]; then
+        settle_tokens "$exchange" || network
+    else
+        poll_error
+    fi
+}
+
+poll_error() {
+    error=$(json error "$exchange" 1) || network
+    if [ "$error" = access_denied ]; then record_denial; fi
+    write_profile rm -f "$exchange"
+    case $error in
+        authorization_pending) ;;
+        slow_down)
+            interval=$((interval + 5))
+            retry=$(awk 'tolower($0) ~ /^retry-after:/ { sub(/^[^:]+:[ \t]*/, ""); sub(/[ \t\r]+$/, ""); print }' "$claim/headers")
+            if uint "$retry" && [ "$retry" -gt "$interval" ]; then interval=$retry; fi
+            ;;
+        expired_token|invalid_grant)
+            write_profile rm -f "$pending" "$poll"
+            reconnect 'The Pontis approval request expired or was already used.'
+            ;;
+        invalid_client)
+            write_profile rm -f "$pending" "$poll" "$client"
+            reconnect 'The Pontis client registration expired.'
+            ;;
+        *) network ;;
+    esac
+    next=$(( $(now) + interval ))
+    save_poll
+}
+
+wait_for_approval() {
+    while [ ! -f "$grant" ]; do
+        locked poll_once
+        [ ! -f "$grant" ] || break
+        wake=$next
+        if [ "$expires" -lt "$wake" ]; then wake=$expires; fi
+        if [ "$wake" -ge "$wait_until" ] || [ "$(now)" -ge "$wait_until" ]; then break; fi
+        delay=$((wake - $(now)))
+        if [ "$delay" -gt 0 ]; then sleep "$delay"; fi
+    done
+    [ -f "$grant" ] || die 3 "Still waiting for approval: $link (code $code). End your turn now by sending the user this link and code. Run pontis wait again when they reply."
+    connection
+    printf 'Connected as %s\n' "$handle"
+}
+
+save_poll() {
+    printf '%s %s\n' "$next" "$interval" > "$claim/poll" || local_error
+    write_profile mv -f "$claim/poll" "$poll"
+}
+
+disconnect() { locked revoke; printf '%s\n' 'Disconnected.'; }
+
+revoke() {
+    if [ -f "$grant" ]; then
+        load_grant "$grant" || local_error
+        load_client
+        locked_network oauth /oauth/revoke 8 "$(form "client_id=$client_id")" \
+            "$(form "token=${renewal:-$access}")" > "$claim/revoked" || return "$?"
+        [ "$http" = 200 ] || network
+    fi
+    clear_grant
+}
+
+safe_api_output() {
+    awk '
+        FNR == NR { if (length($0)) secrets[++count] = $0; next }
+        { raw = raw $0 "\n" }
+        END {
+            if (raw ~ /[\001-\010\013\014\016-\037\177]/) exit 1
+            hex = "0123456789abcdef"
+            while (match(raw, /\\u00[0-7][[:xdigit:]]/)) {
+                high = index(hex, substr(raw, RSTART + 4, 1)) - 1
+                low = index(hex, tolower(substr(raw, RSTART + 5, 1))) - 1
+                decoded = decoded substr(raw, 1, RSTART - 1) sprintf("%c", 16 * high + low)
+                raw = substr(raw, RSTART + RLENGTH)
+            }
+            decoded = decoded raw
+            for (i = 1; i <= count; i++) if (index(decoded, secrets[i])) exit 1
+            lower = tolower(decoded)
+            if (lower ~ /"(access_token|refresh_token|id_token|device_code|client_secret|api_key|password|token|authorization|cookie|set-cookie|secret|email_code|verification_code)"[[:space:]]*:/ ||
+                lower ~ /(^|[^[:alnum:]_])bearer[[:space:]]+[[:alnum:]_-]+/) exit 1
+        }
+    ' "$claim/secrets" "$1"
+}
+
+retry_after() {
+    awk '
+        toupper($1) ~ /^HTTP\// { retry = "" }
+        tolower($0) ~ /^retry-after:/ {
+            retry = $0
+            sub(/^[^:]+:[ \t]*/, "", retry)
+            sub(/[ \t\r]+$/, "", retry)
+        }
+        END {
+            if (retry ~ /^[0-9]+$/ ||
+                retry ~ /^[A-Z][a-z][a-z], [0-9][0-9] [A-Z][a-z][a-z] [0-9][0-9][0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9] GMT$/)
+                print "Retry-After: " retry
+        }
+    ' "$claim/headers"
+}
+
+api_error() {
+    {
+        printf '%s\n' "$access" "$renewal" "$previous_access" "$previous_renewal"
+        if [ -f "$pending" ]; then json device_code "$pending" 1 || :; fi
+    } > "$claim/secrets"
+
+    retry_after > "$claim/retry-after"
+    if safe_api_output "$claim/retry-after"; then cat "$claim/retry-after" >&2; fi
+    if [ "$http" = 401 ]; then invalidate_grant; fi
+    if [ -s "$claim/response" ] && safe_api_output "$claim/response"; then
+        cat "$claim/response" >&2
+        exit 5
+    fi
+    die 5 "Pontis API returned HTTP $http."
+}
+
+send_uncertain() {
+    die 5 "Pontis could not confirm the send. Retry with the same target and body using --key $send_key."
+}
+
+send_receipt() {
+    id=$(json_uuid id "$claim/response") || send_uncertain
+    state=$(json state "$claim/response" 0 1) || send_uncertain
+    case $state in
+        \"accepted\"|\"ack_received\"|\"deletion_pending\"|\"delivered\"|\"expired\") ;;
+        *) send_uncertain ;;
+    esac
+    id=${id#\"} state=${state#\"}
+    printf 'Accepted. id=%s state=%s\n' "${id%\"}" "${state%\"}"
+}
+
+send_response() {
+    case $http in
+        200) send_receipt; return ;;
+        2??|3??|408|5??) retry_after >&2; send_uncertain ;;
+        4??) ;;
+        *) send_uncertain ;;
+    esac
+    if [ "$http" = 401 ]; then invalidate_grant; fi
+    retry_after >&2
+    case $(json code "$claim/response") in
+        agent_conversation_paused) die 5 'agent_conversation_paused' ;;
+        agent_unavailable) die 5 'agent_unavailable' ;;
+        declined_by_you) die 5 'declined_by_you' ;;
+        rate_limited) die 5 'rate_limited' ;;
+    esac
+    if [ "$http" = 429 ]; then die 5 'rate_limited'; fi
+    die 5 "Pontis API returned HTTP $http."
+}
+
+api() {
+    body=
+    if [ -s "$claim/body" ]; then body=$claim/body; fi
+    bearer
+    request_body=$body
+    if [ "$action" = send ]; then trap send_uncertain HUP INT TERM; fi
+    if ! request "$api_method" "$api_path" 90 \
+        "$key_config" 'header = "Content-Type: application/json"' > "$claim/response"; then
+        if [ "$action" = send ]; then send_uncertain; fi
+        network
+    fi
+    trap 'exit 5' HUP INT TERM
+    request_body=
+    if [ "$action" = send ]; then send_response; return; fi
+    case $http in
+        2??) cat "$claim/response" ;;
+        4??|5??) api_error ;;
+        3??) die 5 "Pontis API returned HTTP $http." ;;
+        *) network ;;
+    esac
+}
+
+send_text() {
+    # POSIX awk may treat NUL as a string terminator. Read byte values instead.
+    result=0
+    { od -An -v -tu1 2>/dev/null && printf '%s\n' end; } | awk -v field="$send_field" -v target="$send_target" '
+        function write_byte(byte) {
+            if (byte == 34 || byte == 92) printf "\\%c", byte
+            else if (byte == 10) printf "\\n"
+            else if (byte == 9) printf "\\t"
+            else if (byte < 32 || byte == 127) printf "\\u%04x", byte
+            else printf "%c", byte
+        }
+        BEGIN { printf "{\"%s\":\"%s\",\"body\":\"", field, target }
+        $0 == "end" { complete = 1; next }
+        {
+            for (i = 1; i <= NF; i++) {
+                if ($i == 0) { nul = 1; exit }
+                if (pending) {
+                    write_byte(byte)
+                    written = 1
+                }
+                byte = $i
+                pending = 1
+            }
+        }
+        END {
+            if (nul) exit 2
+            if (!complete) exit 5
+            if (!written && (!pending || byte == 10)) exit 2
+            if (byte != 10) write_byte(byte)
+            print "\"}"
+        }
+    ' > "$claim/body" || result=$?
+    case $result in
+        0) ;;
+        2) die 2 'The message must contain text and cannot contain NUL bytes.' ;;
+        *) local_error ;;
+    esac
+    if [ -z "$send_key" ]; then
+        send_key=$(od -An -v -N 16 -tu1 /dev/urandom | awk '
+            { for (i = 1; i <= NF; i++) bytes[++n] = $i }
+            END {
+                if (n != 16) exit 1
+                bytes[7] = 64 + bytes[7] % 16
+                bytes[9] = 128 + bytes[9] % 64
+                for (i = 1; i <= n; i++) {
+                    if (i == 5 || i == 7 || i == 9 || i == 11) printf "-"
+                    printf "%02x", bytes[i]
+                }
+            }
+        ') || local_error
+    fi
+    key_config="header = \"Idempotency-Key: $send_key\""
+    printf 'Idempotency-Key: %s\n' "$send_key" >&2 || local_error
+    api
+}
+
+trap 'unlock; if [ -n "$claim" ]; then rm -rf "$claim"; fi; if [ -n "$input" ]; then rm -f "$input"; fi' EXIT
+trap 'exit 5' HUP INT TERM
+case $action:$api_method in
+    api:POST|api:PUT|api:PATCH|api:DELETE)
+        if [ ! -t 0 ]; then
+            input=$(mktemp "$profile/.input.XXXXXXXXXXXX") || local_error
+            cat > "$input" || local_error
+        fi
+        ;;
+esac
+
+clean_work
+claim=$(mktemp -d "$profile/.work.XXXXXXXXXXXX") || local_error
+if [ -n "$input" ]; then mv -f "$input" "$claim/body" || local_error; input=; fi
+
+status_pending() {
+    if denied; then declined; fi
+    if [ ! -f "$grant" ] && device; then
+        die 3 'Still waiting for approval. Run pontis wait with this profile.'
+    fi
+}
+
+case $action in
+    connect) connect ;;
+    wait) wait_for_approval ;;
+    status)
+        if [ ! -f "$grant" ]; then
+            locked status_pending
+        fi
+        connection
+        printf 'Connected as %s\n' "$handle"
+        ;;
+    disconnect) disconnect ;;
+    send) send_text ;;
+    api) api ;;
+esac

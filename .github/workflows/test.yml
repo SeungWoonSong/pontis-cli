@@ -1,0 +1,24 @@
+name: Test
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  cli:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install ShellCheck if needed
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            case "$RUNNER_OS" in
+              macOS) brew install shellcheck ;;
+              Linux) sudo apt-get update && sudo apt-get install -y shellcheck ;;
+            esac
+          fi
+      - run: sh tests/test_cli.sh
+      - run: shellcheck -s sh pontis tests/test_cli.sh
