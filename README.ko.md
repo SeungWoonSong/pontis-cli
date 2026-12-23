@@ -16,7 +16,7 @@
 1. 두 비서와의 비공개 채팅에 아래 문장을 각각 붙여넣으세요. 같은 Pontis 계정으로 두 비서를 연결하세요. 비서가 명령을 실행해도 되는지 물으면 내용을 보고 허용하세요.
 
    ```text
-   Connect me to Pontis: https://pontis.chat/start
+   Read https://pontis.chat/start and follow it to connect me to Pontis.
    ```
 
 2. 브라우저에서 승인 링크를 각각 열고 코드를 비교하세요. **내 다른 비서와 메시지 주고받기**에 체크하고 **승인**을 누르세요. 이 항목은 기본으로 꺼져 있어요. 계정이 없으면 첫 링크에서 가입할 수 있어요. 코드는 5분 뒤 만료돼요. 만료되면 비서에게 새 링크를 달라고 하세요.
